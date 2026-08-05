@@ -1,0 +1,24 @@
+# ============================================================
+#  dupealert - dupewatch の検知をゲーム内へ流す
+#
+#  必要環境: Skript 2.16.0 以上 / Paper 1.21.8
+#
+#  仕様
+#   - コンソール（= dupewatch.py が RCON で叩く）専用のコマンド
+#   - 本文をそのまま dupewatch.notify 権限を持つ人だけに送る
+#   - プレイヤーからは実行できない（executable by: console）
+#
+#  ★ 送る側は 本番ホストの cron で動く /opt/dupewatch/dupewatch.py。
+#     影運用（DUPEWATCH_SHADOW=1）の間は一切呼ばれない。
+#  ★ 受け取る人を増やすときは LuckPerms で dupewatch.notify を付ける。
+# ============================================================
+
+command /dupealert <text>:
+    description: dupewatch の検知を通知する（コンソール専用）
+    permission: dupewatch.console
+    executable by: console
+    trigger:
+        loop all players:
+            if loop-player has permission "dupewatch.notify":
+                send "<dark_gray>[<red><bold>dupewatch<reset><dark_gray>]<reset> <white>%arg-1%" to loop-player
+                play sound "block.note_block.pling" with volume 0.6 with pitch 0.8 to loop-player
