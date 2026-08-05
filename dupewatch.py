@@ -36,6 +36,9 @@ RULES = [
     ("pickup_imbalance", "rules.coreprotect", "rule_pickup_imbalance"),
     ("holdings_diff", "rules.inventory", "rule_holdings_diff"),
     ("money_velocity", "rules.economy", "rule_money_velocity"),
+    # R6。dupewatch-agent が書く dupewatch_snapshot を読む。
+    # エージェント未導入・schema 未適用でも黙って 0 件で戻る
+    ("inventory_rollback", "rules.rollback", "rule_inventory_rollback"),
 ]
 
 # 検知ではなく定点観測。戻り値は無く、自分で dupewatch_metrics に書く
@@ -44,7 +47,25 @@ COLLECTORS = [
 ]
 
 # --purge の保持期間（日）
-RETENTION_DAYS = {"dupewatch_alert": 90, "dupewatch_metrics": 365}
+#
+# dupewatch_snapshot は入退出と転送のたびに 1 行増え、evidence の blob も付く。
+# 放っておくと一番太るので短めにしてある。巻き戻りの判定は「直前の行」と
+# 「それより古い同じハッシュ」しか見ないため、30 日あれば足りる。
+# health は容量が小さいが、shadow 期間の判断材料なので snapshot より長く残す。
+RETENTION_DAYS = {
+    "dupewatch_alert": 90,
+    "dupewatch_metrics": 365,
+    "dupewatch_snapshot": 30,
+    "dupewatch_session": 30,
+    "dupewatch_agent_health": 90,
+}
+
+# 保持期間の判定に使う列。書いていない表は created_at を見る。
+# ★ エージェント側の 3 表は ts_ms（epoch ミリ秒）が正で、created_at は
+#   人が読むためだけの列。とはいえ DEFAULT で必ず入るので、掃除にはこちらを使う。
+#   ts_ms で消そうとすると NOW() との比較にミリ秒への換算が要り、
+#   タイムゾーンのずれを持ち込むことになる。
+RETENTION_COLUMN = {"dupewatch_metrics": "taken_at"}
 PURGE_BATCH = 5000
 
 
@@ -112,7 +133,7 @@ def purge(cfg) -> None:
     from lib import db
 
     for table, days in RETENTION_DAYS.items():
-        column = "created_at" if table == "dupewatch_alert" else "taken_at"
+        column = RETENTION_COLUMN.get(table, "created_at")
         where = f"{column} < NOW() - INTERVAL {int(days)} DAY"
 
         if cfg.dry_run:
