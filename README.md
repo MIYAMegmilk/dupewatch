@@ -26,6 +26,8 @@ dupewatch はこれを**読むだけ**。プラグインを1本も足さない�
 | **R3** | **本命。** 持ち物の差分を取り、増えたぶんに対応する入手記録が CoreProtect にあるか照合。**説明のつかない増加だけ**を拾う | `player_data_*` × CoreProtect |
 | **R4** | プレイヤー別の所持金の増加速度 | `operations.log` |
 | **R5** | マネーサプライの総量を記録（アラートは出さない。Grafana 用） | 同上 |
+| **R6** | 入室時の持ち物が「最新ではない過去のスナップショット」と完全一致したら巻き戻り。直前行が無ければ**潔白ではなく判断不能** | `dupewatch_snapshot`（dupewatch-agent が書く） |
+| **R8** | **経済の同期基盤が生きているか。** 同期トリガ2本の存在、直近1時間の更新に `ServerId` が刻まれているか、3台の `Sync_Interval` / `ServerId` / `Type`。無言で片肺になる故障を拾う | `s2_Minecraft` の `information_schema` / `engine.yml` |
 
 R3 が中心。普通に採掘・釣り・チェストからの引き出しをしている人は CoreProtect に必ず記録が残るので、
 **そもそも引っかからない。**
@@ -184,7 +186,7 @@ prefix ごとに引き直すこと。この表は「ログに出た素材だけ�
   どの取引呼び出しが壊れたかは特定できない。→ **段2のプラグインで補う予定**
 - **監視対象外のバニラ dupe**（ピストン等）。「高価値アイテムだけ見る」という方針の裏面
 - `s2_Minecraft` の残高テーブルと QuickShop のログ。`minecraft` DB ユーザーから権限が無い。
-  `GRANT SELECT ON s2_Minecraft.* TO '<ro_user>'` を1回実行すれば精度が上がる
+  `GRANT SELECT, TRIGGER ON s2_Minecraft.* TO '<ro_user>'`（R8 はトリガの有無も見るので TRIGGER が要る） を1回実行すれば精度が上がる
 
 ### 8/1 以前の CoreProtect ログ
 

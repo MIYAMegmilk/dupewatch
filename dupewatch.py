@@ -39,6 +39,8 @@ RULES = [
     # R6。dupewatch-agent が書く dupewatch_snapshot を読む。
     # エージェント未導入・schema 未適用でも黙って 0 件で戻る
     ("inventory_rollback", "rules.rollback", "rule_inventory_rollback"),
+    # R8。経済の同期基盤（トリガ・刻印・engine.yml）が生きているかを毎回確かめる
+    ("economy_sync", "rules.econsync", "rule_economy_sync_health"),
 ]
 
 # 検知ではなく定点観測。戻り値は無く、自分で dupewatch_metrics に書く
