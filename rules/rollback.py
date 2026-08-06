@@ -13,12 +13,27 @@
 #
 #  判定（DESIGN.md の契約。ここからずらさないこと）:
 #    cause=join / join_late の行について
-#      直前の quit / transfer の inv_hash と一致            -> 正常。何も出さない
-#      不一致 かつ それより古い同一プレイヤーの hash と一致  -> 巻き戻り確定。severity 3
+#      直前の quit / transfer と inv・ender の両方が一致    -> 正常。何も出さない
+#      不一致 かつ それより古い同一プレイヤーの行と両方一致  -> 巻き戻り確定。severity 3
 #      不一致 かつ 過去のどれとも一致しない                  -> 何も出さない（正常な変化）
 #      slots_used が 0 同士の一致                           -> 判定から外す
 #      after_ms が下限（既定 3000ms）未満                    -> 判定から外す
 #      直前行が無い                                         -> 「判断不能」として記録する
+#
+#  ★ 一致には ender_hash も要る（2026-08-06）。エージェント側の Verdict が
+#    inv と ender の両方一致を要求するので、ここで inv だけを見ていると
+#    同じ入室について 2 つの結論が出る。どちらかの hash が NULL のときは
+#    「一致」にしない（null == null を一致にすると中身を見ずに結論が出る）。
+#  ★ mc_version が違う行どうしは比較しない（判断不能に倒す）。
+#    ハッシュの材料が DataVersion 依存なので、MC を更新すると過去の全ハッシュが
+#    比較不能になる。ここで判断不能に倒さないと「不一致だが過去のどれとも
+#    一致しない = 正常な変化」に落ちて、更新後は静かに何も検知しなくなる。
+#
+#  ★ 巻き戻りを確定したら dupewatch_flag に source='r6' で行を書く。
+#    エージェントは source='agent' の行だけを自動解除する契約なので、
+#    R6 が書いた行は /dupewatch clear <player> <理由> でしか外れない。
+#    逆に、エージェントが立てた行を R6 が確定できなかったときも自動解除はしない
+#    （下の _dispute_alert のコメント）。
 #
 #  ★ evidence 列（MEDIUMBLOB）は絶対に SELECT しない。
 #    lib/db.py は docker exec 越しの `mysql -B` なので、バイナリを通すと
@@ -51,10 +66,22 @@ RULE_ID = "r6_inventory_rollback"
 #   (プレイヤー, ルール) 単位で畳むので、同じ ID にすると先に出た
 #   「判断不能(INFO)」が後から出る「巻き戻り確定(ALERT)」を飲み込んでしまう
 RULE_ID_UNKNOWN = "r6_rollback_unknown"
+# エージェントが立てたフラグを R6 が裏付けられなかったもの。severity 2。
+# ★ 自動解除はしない（後述）。人に判断を回すための通知
+RULE_ID_DISPUTE = "r6_agent_flag_unconfirmed"
 
 # 判定対象の cause と、比較の基準になる cause
 JOIN_CAUSES = ("join", "join_late")
 DEPARTURE_CAUSES = ("quit", "transfer")
+
+# 制限フラグの表。エージェントと共有する（schema.sql 参照）
+FLAG_TABLE = "dupewatch_flag"
+# source 列の語彙。ここを変えると Java 側の Store.FlagRow と食い違う
+FLAG_SOURCE_R6 = "r6"
+FLAG_SOURCE_AGENT = "agent"
+
+# 列の長さ。はみ出したまま INSERT すると strict mode で落ちる
+FLAG_LIMITS = {"reason": 255, "flagged_server": 16}
 
 # ------------------------------------------------------------
 #  既定の閾値（config.env の THRESHOLD_R6_* で上書きできる）
@@ -81,15 +108,24 @@ GAINED_LIMIT = 4
 
 # 証拠 blob の取り出し方。アラート本文にもそのまま出す
 DUMP_HINT = "/dupewatch dump"
+# フラグの解除の仕方。理由が必須なので、案内にも <理由> まで書く
+CLEAR_HINT = "/dupewatch clear <player> <理由>"
+
+# snapshot.summary をアラートの evidence に載せるときの長さ。
+# evidence 全体は notify 側で切り詰められるので、1 行あたりで詰め込みすぎない
+SUMMARY_BRIEF_CHARS = 160
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?"
                       r"[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$")
 
-# スナップショットの表から読む列。★ evidence は LENGTH() でしか触らない
+# スナップショットの表から読む列。★ evidence は LENGTH() でしか触らない。
+# 並び順を変えたら _row() の添字も一緒に直すこと
 _SNAPSHOT_COLUMNS = (
-    "id, ts_ms, server, player_uuid, LOWER(cause), to_server, after_ms, "
-    "HEX(inv_hash), HEX(prev_inv_hash), slots_used, classes, LENGTH(evidence)"
+    "id, ts_ms, server, player_uuid, player_name, LOWER(cause), to_server, after_ms, "
+    "mc_version, HEX(inv_hash), HEX(ender_hash), HEX(prev_inv_hash), slots_used, "
+    "classes, summary, LENGTH(evidence)"
 )
+_SNAPSHOT_COLUMN_COUNT = 16
 
 
 # ------------------------------------------------------------
@@ -125,7 +161,7 @@ def _classes(raw) -> dict[str, float]:
 
 def _row(raw: list) -> dict | None:
     """SELECT の 1 行を辞書にする。列が足りない行は捨てる"""
-    if len(raw) < 12:
+    if len(raw) < _SNAPSHOT_COLUMN_COUNT:
         log.warning("スナップショットの行を解釈できませんでした（列数 %d）", len(raw))
         return None
     return {
@@ -133,17 +169,52 @@ def _row(raw: list) -> dict | None:
         "ts_ms": _int(raw[1]),
         "server": raw[2] or "",
         "uuid": (raw[3] or "").strip(),
-        "cause": (raw[4] or "").strip().lower(),
-        "to_server": raw[5],
-        "after_ms": _int(raw[6]),
+        # 撮った側が残した名前。NULL のときだけ CoreProtect から引き直す
+        "player_name": (raw[4] or "").strip() or None,
+        "cause": (raw[5] or "").strip().lower(),
+        "to_server": raw[6],
+        "after_ms": _int(raw[7]),
+        "mc_version": (raw[8] or "").strip() or None,
         # HEX() は大文字で返る。念のため揃えておく
-        "inv_hash": (raw[7] or "").strip().upper() or None,
-        "prev_inv_hash": (raw[8] or "").strip().upper() or None,
-        "slots_used": _int(raw[9]),
-        "classes": _classes(raw[10]),
+        "inv_hash": (raw[9] or "").strip().upper() or None,
+        "ender_hash": (raw[10] or "").strip().upper() or None,
+        "prev_inv_hash": (raw[11] or "").strip().upper() or None,
+        "slots_used": _int(raw[12]),
+        "classes": _classes(raw[13]),
+        "summary": (raw[14] or "").strip() or None,
         # ★ 中身ではなくバイト数。0 / None なら証拠が残っていない
-        "evidence_bytes": _int(raw[11]),
+        "evidence_bytes": _int(raw[15]),
     }
+
+
+def _same_content(a: dict, b: dict) -> bool:
+    """2 つの行が「同じ持ち物」か。inv と ender の両方が一致したときだけ True。
+
+    ★ どちらかの hash が NULL なら一致にしない。null == null を一致にすると、
+      中身を 1 バイトも見ずに結論が出てしまう（エージェント側の Verdict にも
+      同じ注意が書いてある）。
+    """
+    for key in ("inv_hash", "ender_hash"):
+        left = a.get(key)
+        right = b.get(key)
+        if not left or not right or left != right:
+            return False
+    return True
+
+
+def _comparable(a: dict, b: dict) -> bool:
+    """mc_version が同じ（または片方が未記録）か。
+
+    ハッシュの材料である serializeAsBytes() の出力は DataVersion 依存なので、
+    版をまたぐ行どうしのハッシュ比較には意味が無い。両方に記録があって
+    食い違うときだけ「比較できない」とする（片方が未記録のときは、
+    エージェントを入れ替えた直後に判断不能が噴き出さないよう従来どおり比べる）。
+    """
+    left = a.get("mc_version")
+    right = b.get("mc_version")
+    if not left or not right:
+        return True
+    return left == right
 
 
 def _order(row: dict) -> tuple[int, int]:
@@ -230,8 +301,10 @@ def _plain(uuid: str) -> str:
 def _load_names(uuids: set[str], cfg) -> dict[str, str]:
     """co_user から名前を引く。キーはハイフン無し小文字の UUID。
 
-    dupewatch_snapshot には名前の列が無い（uuid だけ）。CoreProtect の
-    table-prefix はサーバーごとに違うので、必ず cfg.co_prefixes 経由で組み立てる。
+    ★ これはフォールバック。dupewatch_snapshot.player_name に名前が入っている
+      ので、そちらが NULL だった UUID にだけ使う。CoreProtect の table-prefix は
+      サーバーごとに違ううえ、その台に来たことがない人は co_user に居ないので、
+      名前の正はスナップショット側に置く。
     引けなくても検知は続ける（表示が UUID になるだけ）。
     """
     names: dict[str, str] = {}
@@ -284,20 +357,24 @@ def _previous_departure(history: list[dict], join: dict) -> dict | None:
 
 
 def _older_match(history: list[dict], previous: dict, join: dict) -> dict | None:
-    """previous より古い行の中から、join と同じ inv_hash のものを探す。
+    """previous より古い行の中から、join と持ち物が同じものを探す。
 
     複数見つかったら一番新しいものを返す（= どの時点まで戻ったか）。
+    ★ 一致は inv と ender の両方（_same_content）。エージェント側の Verdict と
+      同じ条件にしないと、同じ入室について 2 つの結論が出る。
     ★ 空インベントリ同士（slots_used が 0 同士）の一致は偶然なので除外する。
+    ★ mc_version が違う行は比較しない（ハッシュの材料が版依存）。
     ★ previous より古い行に限るのは、同じ入室の join と join_late が
       互いに一致してしまうのを避けるため。
     """
     limit = _order(previous)
-    target = join["inv_hash"]
     found = None
     for row in history:
         if _order(row) >= limit:
             continue
-        if not row["inv_hash"] or row["inv_hash"] != target:
+        if not _comparable(row, join):
+            continue
+        if not _same_content(row, join):
             continue
         if row["slots_used"] == 0 and join["slots_used"] == 0:
             continue
@@ -326,6 +403,7 @@ def _fmt(value: float) -> str:
 
 def _brief(row: dict) -> dict:
     """evidence に載せる 1 行ぶんの要約。★ evidence 列の中身は入れない"""
+    summary = row.get("summary")
     return {
         "id": row["id"],
         "ts_ms": row["ts_ms"],
@@ -333,9 +411,14 @@ def _brief(row: dict) -> dict:
         "server": row["server"],
         "to_server": row["to_server"],
         "after_ms": row["after_ms"],
+        "mc_version": row["mc_version"],
         "inv_hash": row["inv_hash"],
+        "ender_hash": row["ender_hash"],
         "slots_used": row["slots_used"],
         "classes": row["classes"],
+        # エージェントが書いた人が読める要約。evidence 列（BLOB）は Python から
+        # 読めないので、人がアラートだけで中身の見当をつけられる唯一の材料
+        "summary": summary[:SUMMARY_BRIEF_CHARS] if summary else None,
         # 証拠 blob は「何バイト残っているか」だけ。中身は /dupewatch dump で取る
         "evidence_bytes": row["evidence_bytes"],
     }
@@ -370,6 +453,171 @@ def _unknown_alert(join: dict, name: str, reason: str) -> Alert:
             ),
         },
     )
+
+
+def _dispute_alert(join: dict, name: str, flag: dict, verdict: str) -> Alert:
+    """エージェントが立てたフラグを R6 が裏付けられなかったときの通知（severity 2）。
+
+    ★ ここで自動解除しないのは、解除が事故になりうるから。
+      R6 が「巻き戻りを確定できない」と言えるのは、
+        ・本当に誤検知だった
+        ・比較に使う行が届いていない / 版が変わって比較できない
+        ・複製したあと持ち物を動かしてハッシュが変わった
+      のどれでもありうる。区別できないものを機械が解除すると、
+      複製の被疑者の制限が黙って外れる。人に判断を回して
+      /dupewatch clear <player> <理由> で理由付きで解除させる。
+    """
+    flagged_ago = max(join["ts_ms"] - flag["flagged_at_ms"], 0) // 1000
+    return Alert(
+        rule=RULE_ID_DISPUTE,
+        severity=2,
+        player_uuid=join["uuid"],
+        player_name=name,
+        server=join["server"],
+        item_class="flag",
+        delta=0.0,
+        window_sec=int(flagged_ago),
+        summary=(
+            f"{name} はエージェントが制限していますが、R6 では巻き戻りを確定できません"
+            f"（今回の判定: {verdict}）。自動解除はしていません。"
+            f"確認して解除するなら {CLEAR_HINT}"
+        ),
+        evidence={
+            "verdict": "disputed",
+            "r6_verdict": verdict,
+            "flag": {
+                "source": flag["source"],
+                "reason": flag["reason"],
+                "shadow": flag["shadow"],
+                "matched_snapshot_id": flag["matched_snapshot_id"],
+                "latest_snapshot_id": flag["latest_snapshot_id"],
+                "flagged_server": flag["flagged_server"],
+                "flagged_at_ms": flag["flagged_at_ms"],
+            },
+            "join": _brief(join),
+            "clear_command": CLEAR_HINT,
+            "note": (
+                "エージェントの判定は「5 分待てない場合の速い経路」であって "
+                "第二の意見ではない。ただし R6 が確定できないことは潔白の証明にも "
+                "ならないので、フラグは自動では外さない。人が中身を "
+                f"{DUMP_HINT} <id> で見てから判断すること"
+            ),
+        },
+    )
+
+
+# ------------------------------------------------------------
+#  制限フラグ（dupewatch_flag）
+#
+#  エージェントと共有する表。書く側が 2 つあり、source 列でどちらが立てたかを
+#  区別する。エージェントは自分が立てた分（source='agent'）だけを自動解除する
+#  契約なので、R6 が書いた行は人が理由を付けないと外れない。
+# ------------------------------------------------------------
+
+_FLAG_COLUMNS = (
+    "player_uuid, active, shadow, reason, matched_snapshot_id, latest_snapshot_id, "
+    "flagged_server, flagged_at_ms, source, released_by, released_at_ms, release_reason"
+)
+
+
+def _clip(value, column: str) -> str:
+    """列の長さに合わせて詰める。はみ出したまま INSERT すると strict mode で落ちる"""
+    limit = FLAG_LIMITS.get(column)
+    s = "" if value is None else str(value)
+    return s if limit is None or len(s) <= limit else s[:limit]
+
+
+def _flag_row(raw: list) -> dict | None:
+    if len(raw) < 12:
+        log.warning("フラグの行を解釈できませんでした（列数 %d）", len(raw))
+        return None
+    return {
+        "uuid": (raw[0] or "").strip(),
+        "active": _int(raw[1]) == 1,
+        "shadow": _int(raw[2]) == 1,
+        "reason": raw[3] or "",
+        "matched_snapshot_id": None if raw[4] is None else _int(raw[4]),
+        "latest_snapshot_id": None if raw[5] is None else _int(raw[5]),
+        "flagged_server": raw[6] or "",
+        "flagged_at_ms": _int(raw[7]),
+        # 語彙は 'agent' / 'r6'。想定外の値は「知らない誰かが立てた」として扱う
+        "source": (raw[8] or "").strip().lower(),
+        "released_by": raw[9],
+        "released_at_ms": None if raw[10] is None else _int(raw[10]),
+        "release_reason": raw[11],
+    }
+
+
+def _load_flags(cfg, uuids: set[str]) -> dict[str, dict]:
+    """対象プレイヤーの現在のフラグを 1 回の SELECT で読む。
+
+    表がまだ無い（schema 未適用 / エージェント未導入）ときは空を返して
+    巻き戻りの検知だけ続ける。フラグが読めないことで通知が止まらないようにする。
+    """
+    targets = sorted({u for u in uuids if u})
+    if not targets:
+        return {}
+    joined = ",".join(db.quote(u) for u in targets)
+    sql = f"SELECT {_FLAG_COLUMNS} FROM {FLAG_TABLE} WHERE player_uuid IN ({joined})"
+    try:
+        raw_rows = db.query(sql, cfg, cfg.alert_db)
+    except db.DBError as exc:
+        log.info("%s を読めません（schema 未適用の可能性）: %s", FLAG_TABLE, exc)
+        return {}
+    out: dict[str, dict] = {}
+    for raw in raw_rows:
+        row = _flag_row(raw)
+        if row and row["uuid"]:
+            out[row["uuid"]] = row
+    return out
+
+
+def _raise_flag(cfg, join: dict, previous: dict, matched: dict, reason: str) -> bool:
+    """巻き戻りを確定した人に source='r6' でフラグを立てる。書けたら True。
+
+    既に行があるときの扱い（ここが agent との競合の決め方）:
+      source='agent' で active … active を維持したまま source を 'r6' に格上げし、
+          reason を R6 の判定で置き換える。記録の正は R6 で、エージェントの判定は
+          「5 分待てない場合の速い経路」なので、確定版が出たらそちらに寄せる。
+          格上げするとエージェントの自動解除（自分が立てた分だけ）の対象から
+          外れる。これが狙いで、確定した制限が WATCH 相で黙って外れなくなる。
+      source='r6' で active … 同じ扱い。今回の id と理由に更新する。
+      解除済み（active=0） … active=1 に戻し、released_* を NULL に戻す。
+          「解除済みなのに制限中」という読めない状態を残さないため。
+          前の解除の記録はアラートの evidence.flag_before に写してある。
+
+    ★ shadow はこちらの慣らし運転の設定をそのまま渡す。shadow=1 の行を
+      エージェントは記録だけに使い、実際の制限には使わない契約。
+    """
+    values = (
+        f"{db.quote(join['uuid'])}, 1, {1 if cfg.shadow else 0}, "
+        f"{db.quote(_clip(reason, 'reason'))}, "
+        f"{int(matched['id'])}, {int(previous['id'])}, "
+        f"{db.quote(_clip(join['server'], 'flagged_server'))}, {int(join['ts_ms'])}, "
+        f"{db.quote(FLAG_SOURCE_R6)}, NULL, NULL, NULL"
+    )
+    sql = (
+        f"INSERT INTO {FLAG_TABLE} ({_FLAG_COLUMNS}) VALUES ({values})"
+        " ON DUPLICATE KEY UPDATE"
+        " active = 1,"
+        " shadow = VALUES(shadow),"
+        " reason = VALUES(reason),"
+        " matched_snapshot_id = VALUES(matched_snapshot_id),"
+        " latest_snapshot_id = VALUES(latest_snapshot_id),"
+        " flagged_server = VALUES(flagged_server),"
+        " flagged_at_ms = VALUES(flagged_at_ms),"
+        " source = VALUES(source),"
+        " released_by = NULL, released_at_ms = NULL, release_reason = NULL"
+    )
+    try:
+        db.execute(sql, cfg, cfg.alert_db)
+    except db.DBError as exc:
+        # 書けなくてもアラートは出す。「制限できなかった」ことを黙らせない
+        log.error("R6: %s にフラグを書けませんでした（uuid=%s）: %s",
+                  FLAG_TABLE, join["uuid"], exc)
+        return False
+    # --dry-run では db.execute が書き込みを飛ばすので、書けたことにしない
+    return not cfg.dry_run
 
 
 # ------------------------------------------------------------
@@ -430,10 +678,28 @@ def rule_inventory_rollback(cfg) -> list[Alert]:
     histories = {uuid: _history(cfg, uuid, ts, history_rows)
                  for uuid, ts in latest.items()}
 
-    names = _load_names({row["uuid"] for row in candidates}, cfg)
+    # 名前は撮った側の player_name が正。NULL の分だけ CoreProtect から引き直す
+    names: dict[str, str] = {}
+    for row in candidates:
+        if row["uuid"] and row["player_name"]:
+            names.setdefault(_plain(row["uuid"]), row["player_name"])
+    missing = {row["uuid"] for row in candidates
+               if row["uuid"] and _plain(row["uuid"]) not in names}
+    if missing:
+        names.update(_load_names(missing, cfg))
+
+    # 今立っているフラグ。巻き戻り確定時の上書きと、エージェントのフラグを
+    # 裏付けられなかったときの通知に使う
+    flags = _load_flags(cfg, {row["uuid"] for row in candidates})
 
     alerts: list[Alert] = []
-    counters = {"normal": 0, "rollback": 0, "unknown": 0, "skipped": 0, "changed": 0}
+    counters = {"normal": 0, "rollback": 0, "unknown": 0, "skipped": 0, "changed": 0,
+                "flagged": 0, "disputed": 0}
+
+    # 巻き戻りを確定した人と、それ以外の結論になった人（最後の 1 件だけ控える）。
+    # エージェントのフラグをどう扱うかはループを回し切ってから決める
+    rolled_back: set[str] = set()
+    unresolved: dict[str, tuple[dict, str]] = {}
 
     for join in candidates:
         name = names.get(_plain(join["uuid"])) or join["uuid"]
@@ -446,19 +712,43 @@ def rule_inventory_rollback(cfg) -> list[Alert]:
                       join["id"], join["after_ms"], min_after_ms)
             continue
 
-        if not join["inv_hash"]:
+        if not join["inv_hash"] or not join["ender_hash"]:
+            # 片方でも欠けていると、エージェントと同じ条件（両方一致）で
+            # 比べられない。潔白にも巻き戻りにもせず判断不能に倒す
             counters["unknown"] += 1
-            alerts.append(_unknown_alert(join, name, "入室時の inv_hash が記録されていない"))
+            unresolved[join["uuid"]] = (join, "判断不能")
+            alerts.append(_unknown_alert(
+                join, name, "入室時の inv_hash / ender_hash が記録されていない"))
             continue
 
         previous = _previous_departure(history, join)
         if previous is None:
             counters["unknown"] += 1
+            unresolved[join["uuid"]] = (join, "判断不能")
             alerts.append(_unknown_alert(join, name, "直前の quit / transfer の記録が無い"))
             continue
 
-        if previous["inv_hash"] and previous["inv_hash"] == join["inv_hash"]:
+        if not previous["inv_hash"] or not previous["ender_hash"]:
+            counters["unknown"] += 1
+            unresolved[join["uuid"]] = (join, "判断不能")
+            alerts.append(_unknown_alert(
+                join, name, "直前の quit / transfer に inv_hash / ender_hash が無い"))
+            continue
+
+        if not _comparable(previous, join):
+            # MC の更新をまたいだ。ハッシュの材料が版依存なので比較に意味が無い。
+            # ここを「不一致」に落とすと、更新後に静かに何も検知しなくなる
+            counters["unknown"] += 1
+            unresolved[join["uuid"]] = (join, "判断不能")
+            alerts.append(_unknown_alert(
+                join, name,
+                f"mc_version が違う（入室 {join['mc_version']} / "
+                f"直前 {previous['mc_version']}）ので比較できない"))
+            continue
+
+        if _same_content(previous, join):
             counters["normal"] += 1
+            unresolved[join["uuid"]] = (join, "正常（直前の退出と一致）")
             continue
 
         matched = _older_match(history, previous, join)
@@ -466,9 +756,11 @@ def rule_inventory_rollback(cfg) -> list[Alert]:
             # 退出時と違うが、過去のどの状態とも一致しない。
             # 転送中に何かを消費した等の正常な変化なので何も言わない
             counters["changed"] += 1
+            unresolved[join["uuid"]] = (join, "正常な変化（過去のどれとも一致しない）")
             continue
 
         counters["rollback"] += 1
+        rolled_back.add(join["uuid"])
 
         gained = _gained(previous, join)
         top = max(gained.items(), key=lambda kv: kv[1]) if gained else None
@@ -491,6 +783,19 @@ def rule_inventory_rollback(cfg) -> list[Alert]:
             f"{matched_ago} 秒前の {matched['cause']} #{matched['id']} と一致）。"
             f"{gained_text}。中身は {DUMP_HINT} {join['id']}"
         )
+
+        # ★ 確定したのでフラグを立てる（source='r6'）。エージェントは
+        #   source='agent' の行しか自動解除しないので、この行は
+        #   /dupewatch clear <player> <理由> でしか外れない。
+        #   既に行があるときの扱いは _raise_flag のコメント参照
+        flag_before = flags.get(join["uuid"])
+        flag_reason = (
+            f"R6: {join['cause']} #{join['id']} の持ち物が "
+            f"#{matched['id']}（{matched_ago} 秒前）の状態に巻き戻っています"
+        )
+        flag_written = _raise_flag(cfg, join, previous, matched, flag_reason)
+        if flag_written:
+            counters["flagged"] += 1
 
         alerts.append(Alert(
             rule=RULE_ID,
@@ -517,7 +822,17 @@ def rule_inventory_rollback(cfg) -> list[Alert]:
                 "agent_prev_inv_hash": join["prev_inv_hash"],
                 "gained": {k: round(v, 4) for k, v in gained.items()},
                 "min_after_ms": min_after_ms,
+                "flag": {
+                    # 書けなかったときは False。制限がかかっていない可能性がある
+                    "written": flag_written,
+                    "source": FLAG_SOURCE_R6,
+                    "reason": flag_reason,
+                    # 上書きする前の行。エージェントが先に立てていたか、
+                    # 一度解除された人が再び引っかかったかがここで分かる
+                    "before": flag_before,
+                },
                 "dump_command": f"{DUMP_HINT} {join['id']}",
+                "clear_command": CLEAR_HINT,
                 "note": (
                     "証拠のアイテムそのもの（evidence 列 MEDIUMBLOB）は Python から "
                     "読んでいない。lib/db.py は docker exec 越しの mysql -B なので "
@@ -527,9 +842,24 @@ def rule_inventory_rollback(cfg) -> list[Alert]:
             },
         ))
 
-    log.info("R6: 判定 %d 件（正常 %d / 巻き戻り %d / 判断不能 %d / 変化のみ %d / 除外 %d）",
+    # ★ エージェント（source='agent'）が立てたフラグを、R6 が今回の入室では
+    #   裏付けられなかった人。自動解除はしない（_dispute_alert のコメント）。
+    #   巻き戻りを確定した人は既に source='r6' へ格上げ済みなので対象外
+    for uuid, (join, verdict) in unresolved.items():
+        if uuid in rolled_back:
+            continue
+        flag = flags.get(uuid)
+        if not flag or not flag["active"] or flag["source"] != FLAG_SOURCE_AGENT:
+            continue
+        counters["disputed"] += 1
+        name = names.get(_plain(uuid)) or uuid
+        alerts.append(_dispute_alert(join, name, flag, verdict))
+
+    log.info("R6: 判定 %d 件（正常 %d / 巻き戻り %d / 判断不能 %d / 変化のみ %d / 除外 %d）"
+             " フラグ %d 件、エージェントのフラグを裏付けられず %d 件",
              len(candidates), counters["normal"], counters["rollback"],
-             counters["unknown"], counters["changed"], counters["skipped"])
+             counters["unknown"], counters["changed"], counters["skipped"],
+             counters["flagged"], counters["disputed"])
 
     if cfg.dry_run:
         # --dry-run では SELECT しか流れない。判定の内訳をその場で見せる
@@ -538,6 +868,8 @@ def rule_inventory_rollback(cfg) -> list[Alert]:
               f" / 巻き戻り {counters['rollback']}"
               f" / 判断不能 {counters['unknown']}"
               f" / 正常な変化 {counters['changed']}"
-              f" / 判定外 {counters['skipped']} ---")
+              f" / 判定外 {counters['skipped']}"
+              f" / フラグ未書き込み（dry-run） {counters['rollback']}"
+              f" / エージェントのフラグ未確定 {counters['disputed']} ---")
 
     return alerts
