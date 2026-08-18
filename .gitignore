@@ -3,3 +3,8 @@ __pycache__/
 config.env
 alerts/
 state/
+
+# --- 第三者ライブラリを混入させない（再配布ライセンスの都合上、必ず維持すること）---
+libs/
+vendor/
+*.jar
